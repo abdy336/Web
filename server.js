@@ -6,6 +6,12 @@ const { Readable } = require('stream');
 const PORT = process.env.PORT || 3000;
 const ALLOW = (process.env.ALLOW || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
 const REFERER = process.env.REFERER || '';
+const TIKWM = process.env.TIKWM_BASE || 'https://www.tikwm.com';
+const BUILTIN_OK = h => /(^|\.)tikwm\.com$/.test(h) || /(tiktokcdn|tiktokv|byteoversea|muscdn|ibytedtos|tiktok)\./.test(h);
+const hostOk = h => !ALLOW.length || ALLOW.includes(h) || BUILTIN_OK(h);
+const cache = new Map();            // /tt jogaplary 10 min
+let lastCall = 0;                   // tikwm: sekuntda 1 haýyş
+const throttle = async () => { const w = Math.max(0, lastCall + 1100 - Date.now()); lastCall = Date.now() + w; if (w) await new Promise(r => setTimeout(r, w)); };
 const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36';
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -27,11 +33,40 @@ http.createServer(async (req, res) => {
   const me = new URL(req.url, 'http://' + req.headers.host);
   if (req.method === 'OPTIONS') return send(res, 204, {});
   if (me.pathname === '/health') return send(res, 200, { 'Content-Type': 'text/plain' }, 'ok');
+  if (me.pathname === '/tt') {
+    const link = me.searchParams.get('url') || '';
+    const self0 = (req.headers['x-forwarded-proto'] || 'https') + '://' + req.headers.host;
+    if (!/^https?:\/\//i.test(link)) return send(res, 400, { 'Content-Type': 'application/json' }, JSON.stringify({ code: -1, msg: 'url gerek' }));
+    const hit = cache.get(link);
+    if (hit && hit.t > Date.now()) return send(res, 200, { 'Content-Type': 'application/json' }, hit.b);
+    const wrapU = u => { if (!u) return u; const abs = new URL(u, TIKWM + '/').href; return self0 + '/?u=' + encodeURIComponent(abs); };
+    let last = { code: -1, msg: 'Wideo tapylmady' };
+    for (let k = 0; k < 3; k++) {
+      try {
+        await throttle();
+        const r = k === 1
+          ? await fetch(TIKWM + '/api/', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'User-Agent': UA }, body: 'url=' + encodeURIComponent(link) + '&hd=1' })
+          : await fetch(TIKWM + '/api/?hd=1&url=' + encodeURIComponent(link), { headers: { 'User-Agent': UA } });
+        const j = await r.json();
+        if (j && j.code === 0 && j.data) {
+          const d = j.data;
+          ['play', 'hdplay', 'wmplay', 'music', 'cover', 'origin_cover', 'dynamic_cover'].forEach(f => { if (d[f]) d[f] = wrapU(d[f]); });
+          const b = JSON.stringify({ code: 0, data: d });
+          cache.set(link, { t: Date.now() + 600000, b });
+          return send(res, 200, { 'Content-Type': 'application/json' }, b);
+        }
+        last = j || last;
+        if (!/limit/i.test(String((j && j.msg) || ''))) break;
+        await new Promise(r => setTimeout(r, 1500));
+      } catch (e) { last = { code: -1, msg: 'tikwm ýetip bolmady: ' + (e && e.message) }; }
+    }
+    return send(res, 200, { 'Content-Type': 'application/json' }, JSON.stringify(last));
+  }
   const target = me.searchParams.get('u');
   const debug = me.searchParams.get('debug');
   if (!target || !/^https?:\/\//i.test(target)) return send(res, 400, { 'Content-Type': 'text/plain; charset=utf-8' }, 'u parametri gerek');
   try {
-    if (ALLOW.length && !ALLOW.includes(new URL(target).hostname.toLowerCase()))
+    if (!hostOk(new URL(target).hostname.toLowerCase()))
       return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, 'bu host rugsat edilmedi');
 
     const h = { 'User-Agent': UA, 'Accept': '*/*' };
