@@ -1,9 +1,11 @@
 // NOX HLS proxy (Render / Node 18+). Ulanyş: https://ADYŇYZ.onrender.com/?u=<link>
-// Ätiýaç üçin Render > Environment: ALLOW=storage3.storagedomain.cfd  (diňe şu hostlara rugsat)
+// Barlag: ...?u=<link>&debug=1  (serweriň jogabyny tekst görnüşinde görkezýär)
+// Render > Environment: ALLOW=storage3.storagedomain.cfd (diňe şu hostlara rugsat), REFERER=https://sahypa.com/ (gerek bolsa)
 const http = require('http');
 const { Readable } = require('stream');
 const PORT = process.env.PORT || 3000;
 const ALLOW = (process.env.ALLOW || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+const REFERER = process.env.REFERER || '';
 const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36';
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -12,45 +14,82 @@ const CORS = {
   'Access-Control-Expose-Headers': '*'
 };
 
+function sniff(b) {
+  if (b.length >= 8 && b.slice(4, 8).toString() === 'ftyp') return 'video/mp4';
+  if (b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'video/webm';
+  if (b.length >= 1 && b[0] === 0x47) return 'video/mp2t';
+  return '';
+}
+const isPlaylist = b => b.slice(0, 16).toString('utf8').replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U');
+const send = (res, code, headers, body) => { res.writeHead(code, { ...CORS, ...headers }); res.end(body); };
+
 http.createServer(async (req, res) => {
   const me = new URL(req.url, 'http://' + req.headers.host);
-  if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
-  if (me.pathname === '/health') { res.writeHead(200, CORS); return res.end('ok'); }
+  if (req.method === 'OPTIONS') return send(res, 204, {});
+  if (me.pathname === '/health') return send(res, 200, { 'Content-Type': 'text/plain' }, 'ok');
   const target = me.searchParams.get('u');
-  if (!target || !/^https?:\/\//i.test(target)) { res.writeHead(400, CORS); return res.end('u parametri gerek'); }
+  const debug = me.searchParams.get('debug');
+  if (!target || !/^https?:\/\//i.test(target)) return send(res, 400, { 'Content-Type': 'text/plain; charset=utf-8' }, 'u parametri gerek');
   try {
-    if (ALLOW.length && !ALLOW.includes(new URL(target).hostname.toLowerCase())) {
-      res.writeHead(403, CORS); return res.end('bu host rugsat edilmedi');
-    }
-    const h = { 'User-Agent': UA };
+    if (ALLOW.length && !ALLOW.includes(new URL(target).hostname.toLowerCase()))
+      return send(res, 403, { 'Content-Type': 'text/plain; charset=utf-8' }, 'bu host rugsat edilmedi');
+
+    const h = { 'User-Agent': UA, 'Accept': '*/*' };
+    if (REFERER) { h.Referer = REFERER; try { h.Origin = new URL(REFERER).origin; } catch (e) {} }
     if (req.headers.range) h.Range = req.headers.range;
     const r = await fetch(target, { headers: h, redirect: 'follow' });
     const ct = r.headers.get('content-type') || '';
     const self = (req.headers['x-forwarded-proto'] || 'https') + '://' + req.headers.host;
 
-    if (/mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target)) {
-      const base = new URL(r.url || target);
-      const wrap = u => self + '/?u=' + encodeURIComponent(new URL(u, base).href);
-      const out = (await r.text()).split('\n').map(line => {
-        const t = line.trim();
-        if (!t) return line;
-        if (t.startsWith('#')) return line.replace(/URI="([^"]+)"/g, (_, u) => 'URI="' + wrap(u) + '"');
-        return wrap(t);
-      }).join('\n');
-      res.writeHead(r.status, { ...CORS, 'Content-Type': 'application/vnd.apple.mpegurl' });
-      return res.end(out);
+    // ýalňyşlyk / barlag: serweriň näme diýenini görkez
+    if (debug || !r.ok) {
+      const buf = Buffer.from(await r.arrayBuffer());
+      const txt = 'Upstream status: ' + r.status + '\nContent-Type: ' + ct + '\nContent-Length: ' + buf.length +
+        '\nFirst bytes (hex): ' + buf.slice(0, 16).toString('hex') +
+        '\nSniffed: ' + (sniff(buf) || (isPlaylist(buf) ? 'm3u8 playlist' : 'unknown')) +
+        '\n\n' + buf.slice(0, 500).toString('utf8').replace(/[^\x09\x0a\x0d\x20-\x7e]/g, '.');
+      return send(res, debug ? 200 : r.status, { 'Content-Type': 'text/plain; charset=utf-8' }, txt);
     }
 
-    const hd = { ...CORS, 'Content-Type': ct || 'application/octet-stream' };
+    const looksM3u8 = /mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target);
+    if (looksM3u8) {
+      // başy 4 KB-a çenli oka: hakyky playlistmi ýa-da ikilik wideomy?
+      const reader = r.body.getReader();
+      const first = await reader.read();
+      const head = Buffer.from(first.value || []);
+      if (isPlaylist(head)) {
+        const chunks = [head];
+        for (;;) { const n = await reader.read(); if (n.done) break; chunks.push(Buffer.from(n.value)); }
+        const base = new URL(r.url || target);
+        const wrap = u => self + '/?u=' + encodeURIComponent(new URL(u, base).href);
+        const out = Buffer.concat(chunks).toString('utf8').split('\n').map(line => {
+          const t = line.trim();
+          if (!t) return line;
+          if (t.startsWith('#')) return line.replace(/URI="([^"]+)"/g, (_, u) => 'URI="' + wrap(u) + '"');
+          return wrap(t);
+        }).join('\n');
+        return send(res, 200, { 'Content-Type': 'application/vnd.apple.mpegurl' }, out);
+      }
+      // playlist däl — ýönekeý wideo faýly; ýaňy okalan bölegi bilen bile geçir
+      const hd = { 'Content-Type': sniff(head) || ct || 'application/octet-stream' };
+      for (const k of ['content-range', 'content-length', 'accept-ranges']) if (r.headers.get(k)) hd[k] = r.headers.get(k);
+      res.writeHead(r.status, { ...CORS, ...hd });
+      res.write(head);
+      req.on('close', () => { try { reader.cancel(); } catch (e) {} });
+      for (;;) { const n = await reader.read(); if (n.done) break; if (!res.write(Buffer.from(n.value))) await new Promise(ok => res.once('drain', ok)); }
+      return res.end();
+    }
+
+    const hd = { 'Content-Type': ct || 'application/octet-stream' };
     for (const k of ['content-range', 'content-length', 'accept-ranges']) if (r.headers.get(k)) hd[k] = r.headers.get(k);
-    res.writeHead(r.status, hd);
+    res.writeHead(r.status, { ...CORS, ...hd });
     if (!r.body) return res.end();
     const rs = Readable.fromWeb(r.body);
     req.on('close', () => { try { rs.destroy(); } catch (e) {} });
     rs.on('error', () => res.end());
     rs.pipe(res);
   } catch (e) {
-    if (!res.headersSent) res.writeHead(502, CORS);
-    res.end('proxy ýalňyşlygy');
+    if (!res.headersSent) send(res, 502, { 'Content-Type': 'text/plain; charset=utf-8' }, 'proxy ýalňyşlygy: ' + (e && e.message));
+    else res.end();
   }
 }).listen(PORT, () => console.log('HLS proxy ' + PORT));
