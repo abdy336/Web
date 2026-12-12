@@ -2,6 +2,7 @@
 // Barlag: ...?u=<link>&debug=1  (serweriň jogabyny tekst görnüşinde görkezýär)
 // Render > Environment: ALLOW=storage3.storagedomain.cfd (diňe şu hostlara rugsat), REFERER=https://sahypa.com/ (gerek bolsa)
 const http = require('http');
+const { spawn } = require('child_process');
 const { Readable } = require('stream');
 const PORT = process.env.PORT || 3000;
 const ALLOW = (process.env.ALLOW || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
@@ -28,6 +29,55 @@ function sniff(b) {
 }
 const isPlaylist = b => b.slice(0, 16).toString('utf8').replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U');
 const send = (res, code, headers, body) => { res.writeHead(code, { ...CORS, ...headers }); res.end(body); };
+
+// ---- /mux?v=<wideo>&a=<ses> : wideo + ses faýlyny ffmpeg bilen bir MP4-e birleşdirýär (kodlamasyz, ýeňil) ----
+let muxBusy = 0;
+const MUX_MAX = Number(process.env.MUX_MAX || 1);
+function mux(req, res, me) {
+  const v = me.searchParams.get('v') || '', a = me.searchParams.get('a') || '';
+  const nm = (me.searchParams.get('n') || 'film').replace(/[^\w\-. ]+/g, '_').slice(0, 80);
+  const text = (code, t) => send(res, code, { 'Content-Type': 'text/plain; charset=utf-8' }, t);
+  if (!/^https?:\/\//i.test(v) || !/^https?:\/\//i.test(a)) return text(400, 'v we a parametrleri gerek');
+  try { if (!hostOk(new URL(v).hostname.toLowerCase()) || !hostOk(new URL(a).hostname.toLowerCase())) return text(403, 'bu host rugsat edilmedi'); }
+  catch (e) { return text(400, 'ýalňyş link'); }
+  if (muxBusy >= MUX_MAX) return text(429, 'Serwer meşgul (başga birleşdirme işleýär). Birnäçe minutdan synanyşyň.');
+  muxBusy++;
+  let ff = null, finished = false, killedByClient = false;
+  const hdr = REFERER ? ['-headers', 'Referer: ' + REFERER + '\r\n'] : [];
+  const inp = u => ['-thread_queue_size', '512', ...hdr, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', '30000000', '-i', u];
+  // sesiň görnüşine görä: AAC (ADTS) -> kodlamasyz+bsf; ýa-da kodlamasyz; iň soňunda aac-a öwür
+  const MODES = [['copy', '-bsf:a', 'aac_adtstoasc'], ['copy'], ['aac', '-b:a', '160k']];
+  const done = () => { if (!finished) { finished = true; muxBusy--; } };
+  const run = mi => {
+    const mode = MODES[mi];
+    const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'http,https,tcp,tls,crypto', '-user_agent', UA,
+      ...inp(v), ...inp(a), '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', mode[0], ...mode.slice(1),
+      '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1'];
+    ff = spawn('ffmpeg', args);
+    let started = false, err = '', pend = [], pendBytes = 0;
+    const commit = () => {
+      if (started) return; started = true;
+      res.writeHead(200, { ...CORS, 'Content-Type': 'video/mp4', 'Content-Disposition': 'attachment; filename="' + nm + '.mp4"', 'Cache-Control': 'no-store' });
+      pend.forEach(c => res.write(c)); pend = [];
+    };
+    ff.stderr.on('data', d => { err += d; if (err.length > 4000) err = err.slice(-4000); });
+    ff.stdout.on('data', c => {
+      if (!started) { pend.push(c); pendBytes += c.length; if (pendBytes >= 2 * 1024 * 1024) commit(); return; }
+      if (!res.write(c)) { ff.stdout.pause(); res.once('drain', () => ff.stdout.resume()); }
+    });
+    ff.on('close', code => {
+      if (killedByClient) return done();
+      if (code !== 0 && !started) {                                   // ilkibaşda ýalňyşlyk — indiki usuly synanyş
+        if (mi + 1 < MODES.length) return run(mi + 1);
+        text(502, 'ffmpeg ýalňyşlygy: ' + (err.trim() || ('kod ' + code))); return done();
+      }
+      commit(); res.end(); done();
+    });
+    ff.on('error', e => { if (!res.headersSent) text(500, 'ffmpeg tapylmady: ' + e.message); done(); });
+  };
+  req.on('close', () => { if (!res.writableEnded && ff) { killedByClient = true; try { ff.kill('SIGKILL'); } catch (e) {} } });
+  run(0);
+}
 
 http.createServer(async (req, res) => {
   const me = new URL(req.url, 'http://' + req.headers.host);
@@ -62,6 +112,7 @@ http.createServer(async (req, res) => {
     }
     return send(res, 200, { 'Content-Type': 'application/json' }, JSON.stringify(last));
   }
+  if (me.pathname === '/mux') return mux(req, res, me);
   const target = me.searchParams.get('u');
   const debug = me.searchParams.get('debug');
   if (!target || !/^https?:\/\//i.test(target)) return send(res, 400, { 'Content-Type': 'text/plain; charset=utf-8' }, 'u parametri gerek');
