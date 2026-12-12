@@ -44,7 +44,10 @@ function mux(req, res, me) {
   muxBusy++;
   let ff = null, finished = false, killedByClient = false;
   const hdr = REFERER ? ['-headers', 'Referer: ' + REFERER + '\r\n'] : [];
-  const inp = u => ['-thread_queue_size', '512', ...hdr, '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', '30000000', '-i', u];
+  // HLS: ffmpeg 6/7 tanamadyk segment uzantylaryny (.jpg, .html, uzantysyz...) ret edýär -> hemmesine rugsat ber
+  const HLS_OPTS = ['-allowed_extensions', 'ALL', '-allowed_segment_extensions', 'ALL', '-extension_picky', '0'];
+  const isHlsU = u => /m3u8/i.test(u);
+  const inp = u => ['-thread_queue_size', '512', ...hdr, ...(isHlsU(u) ? HLS_OPTS : []), '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', '30000000', '-i', u];
   // sesiň görnüşine görä: AAC (ADTS) -> kodlamasyz+bsf; ýa-da kodlamasyz; iň soňunda aac-a öwür
   const MODES = [['copy', '-bsf:a', 'aac_adtstoasc'], ['copy'], ['aac', '-b:a', '160k']];
   const done = () => { if (!finished) { finished = true; muxBusy--; } };
